@@ -1,5 +1,13 @@
 // Public API for Astrodon as a library
 
+import { runBuild } from './build.ts';
+import {
+  DEFAULT_BRAND_NAME,
+  DEFAULT_SITE_TITLE,
+} from './default-template.ts';
+import { startServer } from './serve.ts';
+import { runWatch } from './watch.ts';
+
 /**
  * Options for building a static site with Astrodon.
  *
@@ -24,7 +32,7 @@ export interface BuildOptions {
   template?: string;
   /** Optional path to the components directory (HTML partials like navbar.html) */
   componentsDir?: string;
-  /** Whether to allow network access during build (for remote templates) */
+  /** Retained for compatibility: builds run in-process, so network access follows the caller's permissions */
   allowNet?: boolean;
   /** URL path prefix used by generated internal links and assets (default: '/') */
   basePath?: string;
@@ -38,6 +46,12 @@ export interface BuildOptions {
   logo?: string;
   /** Enable verbose build logging (default: false) */
   verbose?: boolean;
+  /** Inject Prism.js syntax highlighting assets (default: true) */
+  syntaxHighlighting?: boolean;
+  /** Include KaTeX math rendering assets from the default template (default: true) */
+  math?: boolean;
+  /** Include Google Fonts links from the default template (default: true) */
+  googleFonts?: boolean;
 }
 
 /**
@@ -73,27 +87,26 @@ function resolveDefaultAsset(pkgBase: URL, relativePath: string): string {
   return url.protocol === 'file:' ? url.pathname : url.href;
 }
 
-function getBuildScriptArgs(options: BuildOptions, pkgBase: URL): string[] {
-  const resolvedAssetsDir = options.assetsDir ??
-    resolveDefaultAsset(pkgBase, 'assets');
-  const resolvedTemplate = options.template ??
-    resolveDefaultAsset(pkgBase, 'template.ts');
-  const resolvedComponentsDir = options.componentsDir ??
-    resolveDefaultAsset(pkgBase, 'components');
-  const args = [
-    `--contentDir=${options.contentDir}`,
-    `--outDir=${options.outDir}`,
-    `--assetsDir=${resolvedAssetsDir}`,
-    `--template=${resolvedTemplate}`,
-    `--componentsDir=${resolvedComponentsDir}`,
-    `--basePath=${options.basePath ?? '/'}`,
-  ];
-  if (options.siteUrl) args.push(`--siteUrl=${options.siteUrl}`);
-  if (options.siteTitle) args.push(`--siteTitle=${options.siteTitle}`);
-  if (options.brandName) args.push(`--brandName=${options.brandName}`);
-  if (options.logo) args.push(`--logo=${options.logo}`);
-  if (options.verbose) args.push('--verbose=true');
-  return args;
+function resolveBuildDefaults(options: BuildOptions) {
+  const pkgBase = new URL('./', import.meta.url);
+  return {
+    contentDir: options.contentDir,
+    outDir: options.outDir,
+    assetsDir: options.assetsDir ?? resolveDefaultAsset(pkgBase, 'assets'),
+    templatePath: options.template ??
+      resolveDefaultAsset(pkgBase, 'template.ts'),
+    componentsDir: options.componentsDir ??
+      resolveDefaultAsset(pkgBase, 'components'),
+    siteTitle: options.siteTitle ?? DEFAULT_SITE_TITLE,
+    brandName: options.brandName ?? DEFAULT_BRAND_NAME,
+    logo: options.logo ?? '',
+    verbose: options.verbose ?? false,
+    basePath: options.basePath,
+    siteUrl: options.siteUrl,
+    syntaxHighlighting: options.syntaxHighlighting,
+    math: options.math,
+    googleFonts: options.googleFonts,
+  };
 }
 
 /**
@@ -102,49 +115,11 @@ function getBuildScriptArgs(options: BuildOptions, pkgBase: URL): string[] {
  */
 export async function watch(options: WatchOptions): Promise<void> {
   if (options.signal?.aborted) return;
-  const watchScript = getScriptUrl('watch.ts');
-  const pkgBase = new URL('./', import.meta.url);
-  const args = [
-    'run',
-    '--allow-read',
-    '--allow-write',
-    '--allow-run',
-    '--allow-net',
-    watchScript,
-    ...getBuildScriptArgs(options, pkgBase),
-    `--port=${options.port ?? 8000}`,
-  ];
-  const isRemotePkg = pkgBase.protocol === 'http:' ||
-    pkgBase.protocol === 'https:';
-  if (options.allowNet || isRemotePkg) args.push('--allowBuildNet=true');
-
-  const child = new Deno.Command('deno', {
-    args,
-    stdout: 'inherit',
-    stderr: 'inherit',
-  }).spawn();
-  const abort = () => {
-    try {
-      child.kill('SIGTERM');
-    } catch {
-      // The watcher may already have exited.
-    }
-  };
-  options.signal?.addEventListener('abort', abort, { once: true });
-  if (options.signal?.aborted) abort();
-  try {
-    const { code } = await child.status;
-    if (!options.signal?.aborted && code !== 0) {
-      throw new Error('Astrodon watch process failed');
-    }
-  } finally {
-    options.signal?.removeEventListener('abort', abort);
-  }
-}
-
-function getScriptUrl(relativePath: string): string {
-  const base = new URL('./', import.meta.url);
-  return new URL(relativePath, base).toString();
+  await runWatch({
+    ...resolveBuildDefaults(options),
+    port: options.port,
+    signal: options.signal,
+  });
 }
 
 /**
@@ -170,48 +145,7 @@ function getScriptUrl(relativePath: string): string {
  * ```
  */
 export async function build(options: BuildOptions): Promise<void> {
-  const buildScript = getScriptUrl('build.ts');
-  const pkgBase = new URL('./', import.meta.url);
-  const resolvedAssetsDir = options.assetsDir ??
-    resolveDefaultAsset(pkgBase, 'assets');
-  const resolvedTemplate = options.template ??
-    resolveDefaultAsset(pkgBase, 'template.ts');
-  const resolvedComponentsDir = options.componentsDir ??
-    resolveDefaultAsset(pkgBase, 'components');
-
-  const args: string[] = [
-    'run',
-    '--allow-read',
-    '--allow-write',
-    '--allow-run',
-  ];
-  const isRemotePkg = pkgBase.protocol === 'http:' ||
-    pkgBase.protocol === 'https:';
-  if (options.allowNet || isRemotePkg) args.push('--allow-net');
-  args.push(
-    buildScript,
-    `--contentDir=${options.contentDir}`,
-    `--outDir=${options.outDir}`,
-    `--assetsDir=${resolvedAssetsDir}`,
-    `--template=${resolvedTemplate}`,
-    `--componentsDir=${resolvedComponentsDir}`,
-  );
-  if (options.basePath) args.push(`--basePath=${options.basePath}`);
-  if (options.siteUrl) args.push(`--siteUrl=${options.siteUrl}`);
-  if (options.siteTitle) args.push(`--siteTitle=${options.siteTitle}`);
-  if (options.brandName) args.push(`--brandName=${options.brandName}`);
-  if (options.logo) args.push(`--logo=${options.logo}`);
-  if (options.verbose) args.push('--verbose=true');
-
-  const cmd = new Deno.Command('deno', {
-    args,
-    stdout: 'inherit',
-    stderr: 'inherit',
-  });
-  const { code } = await cmd.output();
-  if (code !== 0) {
-    throw new Error('Astrodon build failed');
-  }
+  await runBuild(resolveBuildDefaults(options));
 }
 
 /**
@@ -236,26 +170,10 @@ export async function build(options: BuildOptions): Promise<void> {
  * ```
  */
 export async function serve(options: ServeOptions): Promise<void> {
-  const serveScript = getScriptUrl('serve.ts');
-
-  const args: string[] = [
-    'run',
-    '--allow-read',
-    '--allow-net',
-    '--allow-run',
-    serveScript,
-    `--root=${options.root}`,
-  ];
-  if (options.port) args.push(`--port=${options.port}`);
-  if (options.basePath) args.push(`--basePath=${options.basePath}`);
-
-  const cmd = new Deno.Command('deno', {
-    args,
-    stdout: 'inherit',
-    stderr: 'inherit',
+  const server = await startServer({
+    root: options.root,
+    port: options.port,
+    basePath: options.basePath,
   });
-  const { code } = await cmd.output();
-  if (code !== 0) {
-    throw new Error('Astrodon serve failed');
-  }
+  await server.finished;
 }

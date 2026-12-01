@@ -12,6 +12,7 @@ import {
   toFileUrl,
 } from '@std/path';
 import { BuildCache, computeConfigHash, sha256 } from './cache.ts';
+import { getArg } from './cli.ts';
 import {
   DEFAULT_BRAND_NAME,
   DEFAULT_NAVBAR_HTML,
@@ -19,7 +20,10 @@ import {
   DEFAULT_TEMPLATE,
   NAVBAR_COMPONENT_PLACEHOLDER,
 } from './default-template.ts';
-import { parseMarkdownFrontmatter } from './frontmatter.ts';
+import {
+  parseMarkdownFrontmatter,
+  type ParsedMarkdown,
+} from './frontmatter.ts';
 import { parseMarkdown } from './markdown.ts';
 import {
   generateNavigation,
@@ -38,22 +42,76 @@ import {
   writeSitemap,
 } from './seo.ts';
 
-function getArg(name: string, defaultValue: string): string {
-  const arg = Deno.args.find((a) => a.startsWith(`--${name}=`));
-  return arg ? arg.substring(name.length + 3) : defaultValue;
+export interface BuildParams {
+  contentDir: string;
+  outDir: string;
+  assetsDir: string;
+  componentsDir: string;
+  templatePath: string;
+  siteTitle: string;
+  brandName: string;
+  logo: string;
+  verbose: boolean;
+  basePath?: string;
+  siteUrl?: string;
+  syntaxHighlighting?: boolean;
+  math?: boolean;
+  googleFonts?: boolean;
 }
 
-const contentDir = getArg('contentDir', './routes');
-const outDir = getArg('outDir', './dist');
-const assetsDir = getArg('assetsDir', './assets');
-const componentsDir = getArg('componentsDir', './components');
-const templatePath = getArg('template', './template.ts');
-const siteTitle = getArg('siteTitle', DEFAULT_SITE_TITLE);
-const brandName = getArg('brandName', DEFAULT_BRAND_NAME);
-const logo = getArg('logo', '');
-const verbose = getArg('verbose', 'false') === 'true';
+export function buildParamsFromArgs(args: string[] = Deno.args): BuildParams {
+  return {
+    contentDir: getArg('contentDir', './routes', args),
+    outDir: getArg('outDir', './dist', args),
+    assetsDir: getArg('assetsDir', './assets', args),
+    componentsDir: getArg('componentsDir', './components', args),
+    templatePath: getArg('template', './template.ts', args),
+    siteTitle: getArg('siteTitle', DEFAULT_SITE_TITLE, args),
+    brandName: getArg('brandName', DEFAULT_BRAND_NAME, args),
+    logo: getArg('logo', '', args),
+    verbose: getArg('verbose', 'false', args) === 'true',
+    basePath: getArg('basePath', '/', args),
+    siteUrl: getArg('siteUrl', '', args) || undefined,
+    syntaxHighlighting: getArg('syntaxHighlighting', 'true', args) !== 'false',
+    math: getArg('math', 'true', args) !== 'false',
+    googleFonts: getArg('googleFonts', 'true', args) !== 'false',
+  };
+}
+
+let contentDir: string;
+let outDir: string;
+let assetsDir: string;
+let componentsDir: string;
+let templatePath: string;
+let siteTitle: string;
+let brandName: string;
+let logo: string;
+let verbose: boolean;
 let basePath = '/';
 let siteUrl: string | undefined;
+let syntaxHighlighting = true;
+let math = true;
+let googleFonts = true;
+
+let optimiztAvailable: boolean | undefined;
+
+const parsedFiles = new Map<string, { raw: string; parsed: ParsedMarkdown }>();
+
+async function isOptimiztAvailable(): Promise<boolean> {
+  if (optimiztAvailable === undefined) {
+    try {
+      const { code } = await new Deno.Command('optimizt', {
+        args: ['--help'],
+        stdout: 'null',
+        stderr: 'null',
+      }).output();
+      optimiztAvailable = code === 0;
+    } catch {
+      optimiztAvailable = false;
+    }
+  }
+  return optimiztAvailable;
+}
 
 interface PageData {
   content: string;
@@ -156,9 +214,11 @@ async function processTemplate(
 async function processMarkdownFile(
   filePath: string,
   cache: BuildCache,
+  entry?: { raw: string; parsed: ParsedMarkdown },
+  webpFiles?: Set<string>,
 ): Promise<PageData> {
-  const raw = await Deno.readTextFile(filePath);
-  const parsed = parseMarkdownFrontmatter(raw, filePath);
+  const raw = entry?.raw ?? await Deno.readTextFile(filePath);
+  const parsed = entry?.parsed ?? parseMarkdownFrontmatter(raw, filePath);
   const meta = withPageDefaults(parsed.metadata as Meta, filePath);
 
   // Skip cache when {{routes:toc}} is used since it depends on sibling files.
@@ -178,8 +238,9 @@ async function processMarkdownFile(
     parsed.body,
     filePath,
     contentDir,
+    parsedFiles,
   );
-  const htmlContent = parseMarkdown(tocProcessedContent, outDir);
+  const htmlContent = parseMarkdown(tocProcessedContent, outDir, webpFiles);
   const processedContent = await processTemplate(filePath, htmlContent, meta);
 
   if (!usesToc) {
@@ -200,6 +261,13 @@ function buildBrandLogoHtml(): string {
   }" class="navbar-logo">`;
 }
 
+function stripLines(
+  html: string,
+  predicate: (line: string) => boolean,
+): string {
+  return html.split('\n').filter((line) => !predicate(line)).join('\n');
+}
+
 async function generateHTML(
   content: string,
   meta: Meta,
@@ -208,27 +276,41 @@ async function generateHTML(
 ): Promise<string> {
   let html = DEFAULT_TEMPLATE;
 
-  const navbarHtml = (await loadComponentHtml('navbar'))
-    .replace('{{brandLogo}}', buildBrandLogoHtml())
-    .replace('{{brandName}}', escapeHtml(brandName));
+  if (!math) {
+    html = stripLines(html, (line) => line.includes('katex'));
+  }
+  if (!googleFonts) {
+    html = stripLines(
+      html,
+      (line) =>
+        line.includes('fonts.googleapis.com') ||
+        line.includes('fonts.gstatic.com'),
+    );
+  }
 
-  html = html.replace(NAVBAR_COMPONENT_PLACEHOLDER, navbarHtml);
+  const navbarHtml = (await loadComponentHtml('navbar'))
+    .replace('{{brandLogo}}', () => buildBrandLogoHtml())
+    .replace('{{brandName}}', () => escapeHtml(brandName));
+
+  html = html.replace(NAVBAR_COMPONENT_PLACEHOLDER, () => navbarHtml);
 
   const pageTitle = String(meta.title || siteTitle);
   const fullTitle = pageTitle === siteTitle
     ? escapeHtml(siteTitle)
     : `${escapeHtml(pageTitle)} | ${escapeHtml(siteTitle)}`;
 
-  html = html.replace('{{title}}', fullTitle);
-  html = html.replace('{{content}}', content);
-  html = html.replace('{{navigation}}', navigation);
+  html = html.replace('{{title}}', () => fullTitle);
+  html = html.replace('{{content}}', () => content);
+  html = html.replace('{{navigation}}', () => navigation);
 
-  const additionalScripts = `
+  const additionalScripts = syntaxHighlighting
+    ? `
     <!-- Prism.js for syntax highlighting -->
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/themes/prism.min.css">
     <script defer src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-core.min.js"></script>
     <script defer src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/plugins/autoloader/prism-autoloader.min.js"></script>
-    `;
+    `
+    : '';
 
   const seoMetadata = generateSeoMetadata(
     meta,
@@ -239,7 +321,7 @@ async function generateHTML(
   );
   html = html.replace(
     '</head>',
-    `${seoMetadata}${seoMetadata ? '\n    ' : ''}${additionalScripts}</head>`,
+    () => `${seoMetadata}${seoMetadata ? '\n    ' : ''}${additionalScripts}</head>`,
   );
 
   return prefixInternalUrls(basePath, html);
@@ -321,19 +403,7 @@ async function optimizeImages(): Promise<void> {
 
     if (imageFiles.length === 0) return;
 
-    let optimiztAvailable = false;
-    try {
-      const { code } = await new Deno.Command('optimizt', {
-        args: ['--help'],
-        stdout: 'null',
-        stderr: 'null',
-      }).output();
-      optimiztAvailable = code === 0;
-    } catch {
-      optimiztAvailable = false;
-    }
-
-    if (!optimiztAvailable) {
+    if (!(await isOptimiztAvailable())) {
       if (verbose) {
         console.log('⚠️  optimizt not found, skipping webp optimization');
       }
@@ -450,7 +520,6 @@ async function findOutputCollisions(
     register(outputPathForMarkdown(filePath), `page ${filePath}`);
   }
 
-  let imageOptimizerAvailable: boolean | undefined;
   const pendingWebpOptimizations: Array<{ path: string; source: string }> = [];
   const explicitAssetKeys = new Set<string>();
   async function scanAssets(
@@ -492,19 +561,7 @@ async function findOutputCollisions(
             assetExtension.toLowerCase(),
           )
         ) {
-          if (imageOptimizerAvailable === undefined) {
-            try {
-              const result = await new Deno.Command('optimizt', {
-                args: ['--help'],
-                stdout: 'null',
-                stderr: 'null',
-              }).output();
-              imageOptimizerAvailable = result.code === 0;
-            } catch {
-              imageOptimizerAvailable = false;
-            }
-          }
-          if (imageOptimizerAvailable) {
+          if (await isOptimiztAvailable()) {
             const optimizedPath = `${
               assetPath.slice(0, -assetExtension.length)
             }.webp`;
@@ -532,17 +589,24 @@ async function findOutputCollisions(
   return [...collisions];
 }
 
-async function build(): Promise<void> {
+export async function runBuild(params: BuildParams): Promise<void> {
+  contentDir = params.contentDir;
+  outDir = params.outDir;
+  assetsDir = params.assetsDir;
+  componentsDir = params.componentsDir;
+  templatePath = params.templatePath;
+  siteTitle = params.siteTitle;
+  brandName = params.brandName;
+  logo = params.logo;
+  verbose = params.verbose;
+  syntaxHighlighting = params.syntaxHighlighting ?? true;
+  math = params.math ?? true;
+  googleFonts = params.googleFonts ?? true;
+
   console.log('🚀 Starting build...');
   startBuildTimer();
-  basePath = normalizeBasePath(getArg('basePath', '/'));
-  siteUrl = normalizeSiteUrl(getArg('siteUrl', ''));
-
-  const navItems = await generateNavigation(contentDir);
-  if (verbose) {
-    console.log('Navigation items:', navItems);
-    console.log('Navigation HTML:', generateNavigationHTML(navItems));
-  }
+  basePath = normalizeBasePath(params.basePath ?? '/');
+  siteUrl = normalizeSiteUrl(params.siteUrl ?? '');
 
   const markdownFiles: string[] = [];
   async function scanDirectory(dir: string): Promise<void> {
@@ -574,10 +638,15 @@ async function build(): Promise<void> {
     return;
   }
 
+  parsedFiles.clear();
   const frontmatterErrors: string[] = [];
   for (const filePath of markdownFiles) {
     try {
-      parseMarkdownFrontmatter(await Deno.readTextFile(filePath), filePath);
+      const raw = await Deno.readTextFile(filePath);
+      parsedFiles.set(filePath, {
+        raw,
+        parsed: parseMarkdownFrontmatter(raw, filePath),
+      });
     } catch (error) {
       frontmatterErrors.push(
         error instanceof Error ? error.message : String(error),
@@ -591,6 +660,12 @@ async function build(): Promise<void> {
     );
   }
 
+  const navItems = await generateNavigation(contentDir, parsedFiles);
+  if (verbose) {
+    console.log('Navigation items:', navItems);
+    console.log('Navigation HTML:', generateNavigationHTML(navItems));
+  }
+
   const collisions = await findOutputCollisions(markdownFiles);
   if (collisions.length > 0) {
     collisions.forEach((collision) => console.error(`❌ ${collision}`));
@@ -601,6 +676,26 @@ async function build(): Promise<void> {
 
   await copyAssets();
   await optimizeImages();
+
+  const webpFiles = new Set<string>();
+  async function collectWebpFiles(dir: string, relBase = ''): Promise<void> {
+    try {
+      for await (const entry of Deno.readDir(dir)) {
+        const fullPath = join(dir, entry.name);
+        const rel = relBase ? join(relBase, entry.name) : entry.name;
+        if (entry.isFile) {
+          if (extname(entry.name).toLowerCase() === '.webp') {
+            webpFiles.add(`/assets/${rel.split('\\').join('/')}`);
+          }
+        } else if (entry.isDirectory) {
+          await collectWebpFiles(fullPath, rel);
+        }
+      }
+    } catch {
+      // Assets directory is optional.
+    }
+  }
+  await collectWebpFiles(join(outDir, 'assets'));
 
   const configHash = await computeConfigHash({
     templatePath,
@@ -618,7 +713,12 @@ async function build(): Promise<void> {
     if (verbose) console.log(`📝 Processing ${filePath}...`);
 
     try {
-      const pageData = await processMarkdownFile(filePath, cache);
+      const pageData = await processMarkdownFile(
+        filePath,
+        cache,
+        parsedFiles.get(filePath),
+        webpFiles,
+      );
       const currentPath = pageRoutePath(contentDir, filePath);
       const pageNavigationHTML = generateNavigationHTML(navItems, currentPath);
       const html = await generateHTML(
@@ -666,12 +766,15 @@ async function build(): Promise<void> {
   try {
     const serveUrl = new URL('./serve.ts', import.meta.url);
     if (serveUrl.protocol === 'file:') {
-      let serveSrc = await Deno.readTextFile(serveUrl);
-      serveSrc = serveSrc.replace(
-        'const ROOT = getArg("root", "./dist");',
-        'const ROOT = getArg("root", ".");',
+      const serveSrc = await Deno.readTextFile(serveUrl);
+      const patched = serveSrc.replace(
+        /getArg\(\s*"root"\s*,\s*"\.\/dist"\s*\)/,
+        'getArg("root", ".")',
       );
-      await Deno.writeTextFile(join(outDir, 'serve.ts'), serveSrc);
+      if (patched === serveSrc && verbose) {
+        console.log('⚠️  Could not patch default root in copied serve.ts');
+      }
+      await Deno.writeTextFile(join(outDir, 'serve.ts'), patched);
     }
   } catch (error) {
     console.error('❌ Failed to copy/patch serve.ts:', error);
@@ -683,7 +786,7 @@ async function build(): Promise<void> {
 
 if (import.meta.main) {
   try {
-    await build();
+    await runBuild(buildParamsFromArgs());
   } catch (error) {
     logBuildMetrics();
     console.error(

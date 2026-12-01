@@ -1,6 +1,14 @@
 import { basename, dirname, join, relative } from '@std/path';
-import { parseMarkdownFrontmatter } from './frontmatter.ts';
+import {
+  parseMarkdownFrontmatter,
+  type ParsedMarkdown,
+} from './frontmatter.ts';
 import { escapeHtml } from './seo.ts';
+
+export type ParsedFileLookup = ReadonlyMap<
+  string,
+  { raw: string; parsed: ParsedMarkdown }
+>;
 
 // Frontmatter is arbitrary YAML, so values are intentionally loosely typed.
 // deno-lint-ignore no-explicit-any
@@ -47,6 +55,7 @@ function sortNavItems(items: NavItem[]): void {
 async function scanNavDirectory(
   dirPath: string,
   urlPrefix: string,
+  lookup?: ParsedFileLookup,
 ): Promise<NavItem[]> {
   const items: NavItem[] = [];
 
@@ -59,9 +68,14 @@ async function scanNavDirectory(
       let title = defaultPageTitle(filePath);
 
       try {
-        const content = await Deno.readTextFile(filePath);
+        const lookedUp = lookup?.get(filePath);
         const meta = withPageDefaults(
-          parseMarkdownFrontmatter(content, filePath).metadata as Meta,
+          (lookedUp
+            ? lookedUp.parsed.metadata
+            : parseMarkdownFrontmatter(
+              await Deno.readTextFile(filePath),
+              filePath,
+            ).metadata) as Meta,
           filePath,
         );
         if (meta.date) date = String(meta.date);
@@ -80,6 +94,7 @@ async function scanNavDirectory(
       const children = await scanNavDirectory(
         join(dirPath, entry.name),
         subPrefix,
+        lookup,
       );
       if (children.length > 0) {
         items.push({
@@ -97,9 +112,10 @@ async function scanNavDirectory(
 
 export async function generateNavigation(
   contentDir: string,
+  lookup?: ParsedFileLookup,
 ): Promise<NavItem[]> {
   try {
-    return await scanNavDirectory(contentDir, '');
+    return await scanNavDirectory(contentDir, '', lookup);
   } catch {
     console.error('❌ Could not read routes directory for navigation');
     return [];
@@ -180,6 +196,7 @@ export async function processTOCMarker(
   content: string,
   filePath: string,
   contentDir: string,
+  lookup?: ParsedFileLookup,
 ): Promise<string> {
   const marker = '{{routes:toc}}';
   if (!content.includes(marker)) {
@@ -212,8 +229,13 @@ export async function processTOCMarker(
         entry.name !== 'index.md'
       ) {
         const entryPath = join(targetDir, entry.name);
-        const raw = await Deno.readTextFile(entryPath);
-        const parsed = parseMarkdownFrontmatter(raw, entryPath);
+        const lookedUp = lookup?.get(entryPath);
+        const parsed = lookedUp
+          ? lookedUp.parsed
+          : parseMarkdownFrontmatter(
+            await Deno.readTextFile(entryPath),
+            entryPath,
+          );
         const meta = withPageDefaults(parsed.metadata as Meta, entryPath);
 
         let excerpt = '';

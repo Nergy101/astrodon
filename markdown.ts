@@ -5,6 +5,7 @@ import { escapeHtml, isExternalUrl } from './seo.ts';
 function resolveAssetSrc(
   src: string,
   outDir: string,
+  webpFiles?: Set<string>,
 ): { resolvedSrc: string; changed: boolean } {
   if (isExternalUrl(src)) {
     return { resolvedSrc: src, changed: false };
@@ -18,14 +19,20 @@ function resolveAssetSrc(
   const webpSrc = origSrc
     .replace(/[#?].*$/, '')
     .replace(/\.[^./]+$/, '.webp');
-  const webpPath = join(outDir, webpSrc.replace(/^\/assets\//, 'assets/'));
 
-  try {
-    if (Deno.statSync(webpPath).isFile) {
-      return { resolvedSrc: webpSrc, changed: true };
+  let webpExists: boolean;
+  if (webpFiles) {
+    webpExists = webpFiles.has(webpSrc);
+  } else {
+    const webpPath = join(outDir, webpSrc.replace(/^\/assets\//, 'assets/'));
+    try {
+      webpExists = Deno.statSync(webpPath).isFile;
+    } catch {
+      webpExists = false;
     }
-  } catch {
-    // WebP variant does not exist; fall back to original asset path.
+  }
+  if (webpExists) {
+    return { resolvedSrc: webpSrc, changed: true };
   }
 
   return { resolvedSrc: origSrc, changed: origSrc !== src };
@@ -57,9 +64,14 @@ function escapeCode(code: string): string {
     .replace(/'/g, '&#x27;');
 }
 
-export function parseMarkdown(markdown: string, outDir: string): string {
+export function parseMarkdown(
+  markdown: string,
+  outDir: string,
+  webpFiles?: Set<string>,
+): string {
   // Handle custom {{htmlcode}} ... {{/htmlcode}} blocks before parsing.
   const htmlCodeBlocks: string[] = [];
+  let codeBlockSeq = 0;
   markdown = markdown.replace(
     /\{\{htmlcode\}\}([\s\S]*?)\{\{\/htmlcode\}\}/g,
     (_match, code) => {
@@ -90,15 +102,13 @@ export function parseMarkdown(markdown: string, outDir: string): string {
 
     code({ text, lang }: Tokens.Code): string {
       const language = normalizeLanguage(lang);
-      const uniqueId = `code-${Date.now()}-${
-        Math.random().toString(36).slice(2, 11)
-      }`;
+      const uniqueId = `code-block-${++codeBlockSeq}`;
       return `<div class="code-block-container" data-language="${
         escapeHtml(language)
       }" id="${uniqueId}">
             <div class="code-block-header">
                 <span class="language-label">${escapeHtml(language)}</span>
-                <button class="copy-button" type="button">Copy</button>
+                <button class="copy-button" type="button" aria-label="Copy code to clipboard">Copy</button>
             </div>
             <pre><code class="language-${escapeHtml(language)}">${
         escapeCode(text)
@@ -118,7 +128,7 @@ export function parseMarkdown(markdown: string, outDir: string): string {
     },
 
     image({ href, title, text }: Tokens.Image): string {
-      const { resolvedSrc } = resolveAssetSrc(href, outDir);
+      const { resolvedSrc } = resolveAssetSrc(href, outDir, webpFiles);
       const titleAttr = title ? ` title="${escapeHtml(title)}"` : '';
       return `<img src="${escapeHtml(resolvedSrc)}" alt="${
         escapeHtml(text)
@@ -213,7 +223,11 @@ export function parseMarkdown(markdown: string, outDir: string): string {
   html = html.replace(/<img\s+([^>]*?)>/gi, (match, attrs) => {
     const srcMatch = attrs.match(/src=["']([^"']+)["']/i);
     if (!srcMatch) return match;
-    const { resolvedSrc, changed } = resolveAssetSrc(srcMatch[1], outDir);
+    const { resolvedSrc, changed } = resolveAssetSrc(
+      srcMatch[1],
+      outDir,
+      webpFiles,
+    );
     if (!changed) return match;
     const updatedAttrs = attrs.replace(
       /src=["'][^"']+["']/i,

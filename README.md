@@ -7,7 +7,7 @@ Or check out the look and feel on my blog https://blog.nergy.space
 
 ## Quick start
 
-1. Install Deno 2+ (or Bun 1.0+)
+1. Install Deno 2+
 
 2. Create `deno.json` with JSR import + tasks
 
@@ -298,9 +298,20 @@ deno task serve               # Serve locally
 # pass flags to scripts: deno task serve -- --port=5000
 ```
 
+Framework repo tasks:
+
+```bash
+deno task check               # Type-check all entrypoints
+deno task lint                # Lint
+deno task fmt                 # Format
+deno task test                # Run the test suite
+```
+
 ## Branding and build options
 
 `BuildOptions` accepts `siteTitle` (default: `'Astrodon'`), `brandName` (default: `'Astrodon'`), `logo` (optional navbar image URL), and `verbose` (`--verbose=true` for per-file build logs).
+
+Optional asset toggles (all default to `true`): `syntaxHighlighting` (Prism.js assets), `math` (KaTeX assets in the default template), and `googleFonts` (Google Fonts links in the default template). Set any of them to `false` to keep pages fully self-contained.
 
 ## Custom components
 
