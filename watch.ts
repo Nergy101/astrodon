@@ -1,62 +1,30 @@
 #!/usr/bin/env -S deno run --allow-read --allow-write --allow-run --allow-net
 
 import { basename, dirname, join, resolve } from "@std/path";
+import { buildParamsFromArgs, runBuild, type BuildParams } from "./build.ts";
+import { getArg } from "./cli.ts";
+import { startServer } from "./serve.ts";
 
-function getArg(name: string, defaultValue = ""): string {
-  const arg = Deno.args.find((value) => value.startsWith(`--${name}=`));
-  return arg ? arg.slice(name.length + 3) : defaultValue;
+export interface WatchParams extends BuildParams {
+  port?: number;
+  signal?: AbortSignal;
+  exitProcess?: boolean;
 }
 
-const contentDir = getArg("contentDir", "./routes");
-const outDir = getArg("outDir", "./dist");
-const assetsDir = getArg("assetsDir", "./assets");
-const templatePath = getArg("template", "./template.ts");
-const componentsDir = getArg("componentsDir", "./components");
-const basePath = getArg("basePath", "/");
-const siteUrl = getArg("siteUrl");
-const siteTitle = getArg("siteTitle");
-const brandName = getArg("brandName");
-const logo = getArg("logo");
-const verbose = getArg("verbose") === "true";
-const port = Number(getArg("port", "8000"));
-const allowBuildNet = getArg("allowBuildNet") === "true" ||
-  ["http:", "https:"].includes(new URL("./", import.meta.url).protocol);
-const buildScript = new URL("./build.ts", import.meta.url).toString();
-const serveScript = new URL("./serve.ts", import.meta.url).toString();
-
-function buildArgs(): string[] {
-  const args = [
-    "run",
-    "--allow-read",
-    "--allow-write",
-    "--allow-run",
-  ];
-  if (allowBuildNet) args.push("--allow-net");
-  args.push(
-    buildScript,
-    `--contentDir=${contentDir}`,
-    `--outDir=${outDir}`,
-    `--assetsDir=${assetsDir}`,
-    `--template=${templatePath}`,
-    `--componentsDir=${componentsDir}`,
-    `--basePath=${basePath}`,
-  );
-  if (siteUrl) args.push(`--siteUrl=${siteUrl}`);
-  if (siteTitle) args.push(`--siteTitle=${siteTitle}`);
-  if (brandName) args.push(`--brandName=${brandName}`);
-  if (logo) args.push(`--logo=${logo}`);
-  if (verbose) args.push("--verbose=true");
-  return args;
+export function watchParamsFromArgs(args: string[] = Deno.args): WatchParams {
+  return {
+    ...buildParamsFromArgs(args),
+    port: Number(getArg("port", "8000", args)),
+  };
 }
 
-async function buildOnce(): Promise<boolean> {
-  const { code } = await new Deno.Command("deno", {
-    args: buildArgs(),
-    stdout: "inherit",
-    stderr: "inherit",
-  }).output();
-  return code === 0;
-}
+let contentDir: string;
+let outDir: string;
+let assetsDir: string;
+let templatePath: string;
+let componentsDir: string;
+let basePath: string;
+let port = 8000;
 
 function canonicalPath(path: string): string {
   const resolved = resolve(path);
@@ -75,13 +43,14 @@ function canonicalPath(path: string): string {
   }
 }
 
-const isRemoteTemplate = templatePath.startsWith("http://") ||
+const isRemoteTemplate = () =>
+  templatePath.startsWith("http://") ||
   templatePath.startsWith("https://") ||
   templatePath.startsWith("file://");
 
 function watcherRoots(): string[] {
   const paths = [contentDir, assetsDir, componentsDir];
-  if (!isRemoteTemplate) paths.push(templatePath);
+  if (!isRemoteTemplate()) paths.push(templatePath);
   return [
     ...new Set(
       paths.map((path) => {
@@ -122,7 +91,7 @@ function isRelevantInput(path: string): boolean {
     )
   ) return true;
 
-  if (isRemoteTemplate) return false;
+  if (isRemoteTemplate()) return false;
   const templateAbsolutePath = canonicalPath(templatePath);
   try {
     if (Deno.statSync(templateAbsolutePath).isDirectory) {
@@ -134,25 +103,34 @@ function isRelevantInput(path: string): boolean {
   return changedPath === templateAbsolutePath;
 }
 
-async function main(): Promise<void> {
+export async function runWatch(options: WatchParams): Promise<void> {
+  contentDir = options.contentDir;
+  outDir = options.outDir;
+  assetsDir = options.assetsDir;
+  templatePath = options.templatePath;
+  componentsDir = options.componentsDir;
+  basePath = options.basePath ?? "/";
+  port = options.port ?? 8000;
+  const exitProcess = options.exitProcess ?? false;
+
   const watcher = Deno.watchFs(watcherRoots());
-  let serveProcess: Deno.ChildProcess | undefined;
-  let serveExitCode: number | undefined;
+  let server: Deno.HttpServer | undefined;
+  let serverFailed = false;
   let debounceTimer: ReturnType<typeof setTimeout> | undefined;
   let stopping = false;
-  const shutdownServe = async () => {
+
+  const shutdownServer = async () => {
     if (debounceTimer !== undefined) {
       clearTimeout(debounceTimer);
       debounceTimer = undefined;
     }
-    if (serveProcess) {
+    if (server) {
       try {
-        serveProcess.kill("SIGTERM");
+        await server.shutdown();
       } catch {
         // It may have exited already.
       }
-      await serveProcess.status.catch(() => {});
-      serveProcess = undefined;
+      server = undefined;
     }
   };
   const closeWatcher = () => {
@@ -163,40 +141,48 @@ async function main(): Promise<void> {
     } catch {
       // Ignore if already closed.
     }
-    void shutdownServe().finally(() => {
-      Deno.exit(0);
+    void shutdownServer().finally(() => {
+      if (exitProcess) Deno.exit(0);
     });
   };
-  Deno.addSignalListener("SIGINT", closeWatcher);
-  Deno.addSignalListener("SIGTERM", closeWatcher);
+  const onAbort = () => closeWatcher();
+  options.signal?.addEventListener("abort", onAbort, { once: true });
+  if (exitProcess) {
+    Deno.addSignalListener("SIGINT", closeWatcher);
+    Deno.addSignalListener("SIGTERM", closeWatcher);
+  }
 
   try {
+    const buildOnce = async (): Promise<boolean> => {
+      try {
+        await runBuild(options);
+        return true;
+      } catch (error) {
+        console.error(
+          `❌ Build failed: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+        return false;
+      }
+    };
+
     const initialBuildSucceeded = await buildOnce();
     if (!initialBuildSucceeded) {
       console.error("⚠️  Initial build failed; watching for a fix.");
     }
     if (stopping) return;
 
-    serveProcess = new Deno.Command("deno", {
-      args: [
-        "run",
-        "--allow-read",
-        "--allow-net",
-        serveScript,
-        `--root=${outDir}`,
-        `--port=${port}`,
-        `--basePath=${basePath}`,
-        "--liveReload=true",
-      ],
-      stdout: "inherit",
-      stderr: "inherit",
-    }).spawn();
-    void serveProcess.status.then((status) => {
+    server = await startServer({
+      root: outDir,
+      port,
+      basePath,
+      liveReload: true,
+    });
+    void server.finished.then(() => {
       if (!stopping) {
-        serveExitCode = status.code;
-        console.error(
-          `❌ Development server exited with status ${status.code}`,
-        );
+        serverFailed = true;
+        console.error("❌ Development server exited unexpectedly");
         closeWatcher();
       }
     });
@@ -249,8 +235,8 @@ async function main(): Promise<void> {
     }
 
     if (debounceTimer !== undefined) clearTimeout(debounceTimer);
-    if (serveExitCode !== undefined) {
-      throw new Error(`Development server exited with status ${serveExitCode}`);
+    if (serverFailed) {
+      throw new Error("Development server exited unexpectedly");
     }
   } finally {
     stopping = true;
@@ -259,15 +245,18 @@ async function main(): Promise<void> {
     } catch {
       // Ignore if already closed.
     }
-    Deno.removeSignalListener("SIGINT", closeWatcher);
-    Deno.removeSignalListener("SIGTERM", closeWatcher);
-    await shutdownServe();
+    options.signal?.removeEventListener("abort", onAbort);
+    if (exitProcess) {
+      Deno.removeSignalListener("SIGINT", closeWatcher);
+      Deno.removeSignalListener("SIGTERM", closeWatcher);
+    }
+    await shutdownServer();
   }
 }
 
 if (import.meta.main) {
   try {
-    await main();
+    await runWatch({ ...watchParamsFromArgs(), exitProcess: true });
   } catch (error) {
     console.error(
       `❌ Astrodon watch failed: ${

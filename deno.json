@@ -6,6 +6,9 @@
   "exports": "./mod.ts",
   "tasks": {
     "benchmark": "deno run --allow-read --allow-write --allow-run --allow-net performance-test.ts",
+    "check": "deno check mod.ts build.ts serve.ts watch.ts",
+    "lint": "deno lint",
+    "fmt": "deno fmt",
     "test": "deno test --allow-read --allow-write --allow-run --allow-net",
     "publish": "deno publish"
   },
@@ -22,6 +25,7 @@
     "include": [
       "mod.ts",
       "build.ts",
+      "cli.ts",
       "cache.ts",
       "default-template.ts",
       "frontmatter.ts",
@@ -36,7 +40,6 @@
     ]
   },
   "compatibility": {
-    "deno": "^2.5.0",
-    "bun": "^1.0.0"
+    "deno": "^2.5.0"
   }
 }
