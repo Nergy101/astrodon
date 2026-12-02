@@ -589,7 +589,17 @@ async function findOutputCollisions(
   return [...collisions];
 }
 
-export async function runBuild(params: BuildParams): Promise<void> {
+// Builds share module-level state, so concurrent callers are serialized:
+// in-process builds must not interleave and corrupt each other's config.
+let buildQueue: Promise<void> = Promise.resolve();
+
+export function runBuild(params: BuildParams): Promise<void> {
+  const run = buildQueue.then(() => executeBuild(params));
+  buildQueue = run.catch(() => {});
+  return run;
+}
+
+async function executeBuild(params: BuildParams): Promise<void> {
   contentDir = params.contentDir;
   outDir = params.outDir;
   assetsDir = params.assetsDir;

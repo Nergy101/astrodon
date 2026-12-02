@@ -24,10 +24,21 @@ Deno.test('template replacement treats $ patterns in content and titles literall
     await build({ contentDir, outDir });
 
     const html = await Deno.readTextFile(join(outDir, 'dollar.html'));
-    assertStringIncludes(html, "Price $& and $' and $` here | Astrodon");
-    assertStringIncludes(html, "Body with $& and $' and $` inside.");
+    // Markers are replaced literally; HTML entities are the expected encoding.
+    const decoded = html
+      .replace(/&#39;/g, "'")
+      .replace(/&quot;/g, '"')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&amp;/g, '&');
+    assertStringIncludes(decoded, "Price $& and $' and $` here | Astrodon");
+    assertStringIncludes(decoded, "Body with $& and $' and $` inside.");
     assert(!html.includes('{{title}}'), 'title marker must be fully replaced');
     assert(!html.includes('{{content}}'), 'content marker must be fully replaced');
+    assert(
+      html.includes("Price $&amp; and $' and $` here"),
+      'dollar patterns must survive escaping instead of being expanded',
+    );
   } finally {
     await cleanupDir(root);
   }
@@ -54,6 +65,35 @@ Deno.test('code block IDs are deterministic across fresh builds', async () => {
     const idsB = [...htmlB.matchAll(/id="(code-block-\d+)"/g)].map((m) => m[1]);
     assertEquals(idsA, ['code-block-1', 'code-block-2']);
     assertEquals(idsA, idsB);
+  } finally {
+    await cleanupDir(root);
+  }
+});
+
+Deno.test('concurrent in-process builds do not share configuration', async () => {
+  const root = await Deno.makeTempDir({ prefix: 'astrodon-concurrent-' });
+  const firstContent = join(root, 'routes-a');
+  const secondContent = join(root, 'routes-b');
+  const firstOut = join(root, 'dist-a');
+  const secondOut = join(root, 'dist-b');
+
+  try {
+    await createTestContent(firstContent, 'index.md', '# First site\n');
+    await createTestContent(secondContent, 'index.md', '# Second site\n');
+
+    await Promise.all([
+      build({ contentDir: firstContent, outDir: firstOut, siteTitle: 'Alpha' }),
+      build({ contentDir: secondContent, outDir: secondOut, siteTitle: 'Beta' }),
+    ]);
+
+    const firstHtml = await Deno.readTextFile(join(firstOut, 'index.html'));
+    const secondHtml = await Deno.readTextFile(join(secondOut, 'index.html'));
+    assertStringIncludes(firstHtml, 'Alpha');
+    assert(!firstHtml.includes('Beta'));
+    assertStringIncludes(secondHtml, 'Beta');
+    assert(!secondHtml.includes('Alpha'));
+    assertStringIncludes(firstHtml, 'First site');
+    assertStringIncludes(secondHtml, 'Second site');
   } finally {
     await cleanupDir(root);
   }
